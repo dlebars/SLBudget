@@ -4,7 +4,7 @@ import os
 import datetime
 import numpy as np
 import pandas as pd
-import statsmodels.api as sm
+from scipy.ndimage import binary_dilation, label
 import xarray as xr
 import gzip
 
@@ -376,6 +376,26 @@ def altimetry_obs(location, box):
     
     return df
 
+def steric_mask_med(da):
+    '''Define a mask for the Mediterranean Sea'''
+    lat = np.array(da.lat)
+    lon = np.array(da.lon)
+    LatAr = np.repeat(lat[:,np.newaxis], len(lon), 1)
+    LatAr = xr.DataArray(LatAr, dims=['lat', 'lon'], 
+                         coords={'lat' : lat, 'lon' : lon})
+    LonAr = np.repeat(lon[np.newaxis,:], len(lat), 0)
+    LonAr = xr.DataArray(LonAr, dims=['lat', 'lon'], 
+                         coords={'lat' : lat, 'lon' : lon})
+
+    mask_med = xr.where(np.isnan(da[0,0,:,:]), np.nan, 1)
+    mask_med1 = mask_med.where((LonAr >= -8) & (LatAr <= 42) )
+    mask_med1 = xr.where(np.isnan(mask_med1), 1, np.nan)
+    mask_med2 = mask_med.where((LonAr >= 1) & (LatAr <= 48) )
+    mask_med2 = xr.where(np.isnan(mask_med2), 1, np.nan)
+    mask_med = mask_med * mask_med1 * mask_med2
+
+    return mask_med
+
 def steric_masks_north_sea(da, mask_name):
     '''Define a few masks to use to compute the steric expansion that is felt 
     in the North Sea.
@@ -384,21 +404,7 @@ def steric_masks_north_sea(da, mask_name):
     
     if mask_name == 'ENS':
         # Extended North Sea mask
-        lat = np.array(da.lat)
-        lon = np.array(da.lon)
-        LatAr = np.repeat(lat[:,np.newaxis], len(lon), 1)
-        LatAr = xr.DataArray(LatAr, dims=['lat', 'lon'], 
-                             coords={'lat' : lat, 'lon' : lon})
-        LonAr = np.repeat(lon[np.newaxis,:], len(lat), 0)
-        LonAr = xr.DataArray(LonAr, dims=['lat', 'lon'], 
-                             coords={'lat' : lat, 'lon' : lon})
-
-        mask_med = xr.where(np.isnan(da[0,0,:,:]), np.nan, 1)
-        mask_med1 = mask_med.where((LonAr >= -8) & (LatAr <= 42) )
-        mask_med1 = xr.where(np.isnan(mask_med1), 1, np.nan)
-        mask_med2 = mask_med.where((LonAr >= 1) & (LatAr <= 48) )
-        mask_med2 = xr.where(np.isnan(mask_med2), 1, np.nan)
-        mask_med = mask_med * mask_med1 * mask_med2
+        mask_med = steric_mask_med(da)
 
         mask = xr.where(np.isnan(da[0,0,:,:]), np.nan, 1)
         mask = mask.where(mask.lon <= 7)
@@ -415,6 +421,15 @@ def steric_masks_north_sea(da, mask_name):
         mask = mask.where(mask.lon >= -12)
         mask = mask.where(mask.lat <= 52)
         mask = mask.where(mask.lat >= 35)
+
+    elif mask_name == 'EBB2':
+        # Extended bay of Biscay
+        mask = xr.where(np.isnan(da[0,:,:,:]
+                                 .sel(depth=2000, method='nearest')), np.nan, 1)
+        mask = mask.where(mask.lon <= -2)
+        mask = mask.where(mask.lon >= -14)
+        mask = mask.where(mask.lat <= 52)
+        mask = mask.where(mask.lat >= 38)
 
     elif mask_name == 'BB':
         # Bay of Biscay
@@ -433,6 +448,83 @@ def steric_masks_north_sea(da, mask_name):
         mask = mask.where(mask.lon >= -10)
         mask = mask.where(mask.lat <= 69)
         mask = mask.where(mask.lat >= 60)
+
+    elif mask_name == 'ACS':
+        # Define a region along the full coastal shelf.
+        # 1) Select the shelf break with a depth of 1000m.
+        # 2) Select an area of 300km in the deep ocean. This is more grid cells
+        # in the North than in the South of the domain.
+        # 3) Select only the ocean location with a depth of 2000.
+        
+        # Compute the number of longitudinal grid boxes for a given distance
+        max_dist_km=300
+        R = 6371.0  # Earth radius in km
+        lats = da.lat.values
+        
+        deg_to_km = (np.pi / 180.0) * R * np.cos(np.radians(lats))
+        delta_deg = np.round(max_dist_km / deg_to_km).astype(int)
+        delta_deg_da = xr.DataArray(delta_deg, 
+                                    coords={"lat":da.lat}, 
+                                    dims=["lat"], 
+                                    name="Number of lon grid cells")
+        
+        # Select ocean areas deeper than 1000m
+        mask = xr.where(np.isnan(da[0,:,:,:]
+                                 .sel(depth=1000, method='nearest')), True, False)
+    
+        # Mask the Mediterannean Sea
+        mask_med = steric_mask_med(da)
+        mask = mask*mask_med
+    
+        # Use labels to mask the continents
+        labeled_np, num_features = label(mask)
+        
+        labeled_da = xr.DataArray(
+            labeled_np, coords=mask.coords, dims=mask.dims, name="labeled_regions"
+        )
+        val = labeled_da.sel(lat=50, lon=10).values
+        
+        mask = xr.where(labeled_da == val, True, False)
+        
+        data_dict = {}
+        
+        for idx, d in enumerate(np.unique(delta_deg_da)):
+            expanded_mask = binary_dilation(mask, iterations=d)
+            expanded_mask_da = xr.DataArray(
+                expanded_mask, coords=mask.coords, dims=mask.dims, name="labeled_regions"
+            )
+            # Store it in the dictionary with a variable name key
+            var_name = f"dilation_{d}"
+            data_dict[var_name] = expanded_mask_da
+        
+            if idx==0:
+                combined_mask = expanded_mask_da
+            else:
+                first_true_idx = np.argmax(delta_deg_da.isin([d]).values)
+        
+                lat_idx_condition = xr.DataArray(
+                    np.arange(mask.lat.size) < first_true_idx,
+                    coords={"lat": mask.lat},
+                    dims=["lat"],
+                )
+                
+                combined_mask = xr.where(lat_idx_condition, combined_mask, expanded_mask_da)
+    
+        # Mask areas shallower than 2000m
+        mask2000 = xr.where(np.isnan(da[0,:,:,:]
+                                  .sel(depth=2000, method='nearest')), False, True)
+    
+        mask_cs = combined_mask & ~mask & mask2000
+    
+        # Convert mask from 0/1 to True/False
+        mask_cs = xr.where(mask_cs==0, np.nan, 1)
+    
+        mask_cs = mask_cs.where(mask_cs.lat <= 69)
+        mask_cs = mask_cs.where(mask_cs.lat >= 38)
+        mask_cs = mask_cs.where(mask_cs.lon <= 8)
+
+        # Give same name as other masks
+        mask = mask_cs
         
     else:
         print('ERROR: mask_name argument is not available')
